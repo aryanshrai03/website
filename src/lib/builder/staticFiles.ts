@@ -25,7 +25,7 @@ export const ALLOWED_TEXT_EXTENSIONS_LABEL =
   ".html, .css, .js, .mjs, .json, .svg, .txt, .md";
 
 export const MAX_DRAFT_BYTES = 10 * 1024 * 1024;
-export const MAX_TEXT_FILE_BYTES = 512 * 1024;
+export const MAX_TEXT_FILE_BYTES = 1800 * 1024;
 /**
  * Cap for the combined base64 image payload stored in a draft. Keeps the
  * serialized draft comfortably under D1's ~1.43 MiB row/binary ceiling.
