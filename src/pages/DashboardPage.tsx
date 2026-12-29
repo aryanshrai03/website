@@ -1,7 +1,8 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { Trans, useTranslation } from "react-i18next";
 import NiceModal from "@ebay/nice-modal-react";
+import { useQueryClient } from "@tanstack/react-query";
 import { useAuth } from "@/hooks/api/useAuth";
 import {
   useMySubdomains,
@@ -12,6 +13,11 @@ import {
 } from "@/hooks/api/useSubdomains";
 import { useMyHostings, useDeleteHosting } from "@/hooks/api/useHosting";
 import {
+  aiProjectKeys,
+  useMyAiProjects,
+} from "@/hooks/api/useAiProjects";
+import {
+  AIBuilderModal,
   CreateSubdomainModal,
   DeployHostingModal,
   EditSubdomainModal,
@@ -19,9 +25,11 @@ import {
 } from "@/components";
 import Toast from "@/components/Toast";
 import {
+  AI_DAILY_MSG_LIMIT,
   DOMAIN_SUFFIX,
   DEFAULT_SUBDOMAIN_LIMIT,
   REGISTRAR_AT_CAPACITY,
+  ROUTES,
 } from "@/lib/constants";
 import {
   Subdomain,
@@ -31,6 +39,34 @@ import {
 } from "@/types/api";
 import { getErrorMessage } from "@/lib/validation";
 import { BlueprintCard } from "@/components/blueprint";
+import * as aiApi from "@/lib/aiApi";
+import type { AiProjectList, AiProjectSummary } from "@/lib/aiApi";
+
+/** One row in PART №02: a published site and/or an AI Builder draft. */
+interface SiteRow {
+  key: string;
+  subdomain: string;
+  hosting?: HostingStatus;
+  draft?: AiProjectSummary;
+}
+
+function isMissingAiProjectError(error: unknown): boolean {
+  return (
+    error instanceof aiApi.AiApiError &&
+    (error.status === 404 || error.code === "project_not_found")
+  );
+}
+
+function cleanupErrorMessage(error: unknown): string {
+  if (error instanceof Error && error.message) return error.message;
+  return "Unknown error";
+}
+
+function aiProjectErrorMessage(error: unknown, fallback: string): string {
+  if (error instanceof aiApi.AiApiError && error.message) return error.message;
+  if (error instanceof Error && error.message) return error.message;
+  return fallback;
+}
 
 const SectionCard = ({
   partNumber,
@@ -73,7 +109,13 @@ const DashboardPage = () => {
   const { t } = useTranslation();
   const { user, isAuthenticated, logout, isLoading: authLoading } = useAuth();
 
-  const { data: subdomains = [], isLoading, error } = useMySubdomains();
+  const queryClient = useQueryClient();
+  const {
+    data: subdomains = [],
+    isLoading,
+    error,
+    isSuccess: subdomainsLoaded,
+  } = useMySubdomains();
   const { data: subdomainQuota } = useMySubdomainLimit();
   const createMutation = useCreateSubdomain();
   const updateMutation = useUpdateSubdomain();
@@ -81,6 +123,15 @@ const DashboardPage = () => {
 
   const { data: hostings = [], isLoading: hostingsLoading } = useMyHostings();
   const deleteHostingMutation = useDeleteHosting();
+  const { data: aiProjectsData } = useMyAiProjects();
+  const aiProjects = useMemo(
+    () => aiProjectsData?.projects ?? [],
+    [aiProjectsData],
+  );
+  const aiProjectLimit = aiProjectsData?.limit ?? DEFAULT_SUBDOMAIN_LIMIT;
+  const aiProjectUsage = aiProjectsData
+    ? `${aiProjects.length}/${aiProjectLimit} AI projects`
+    : `up to ${aiProjectLimit} AI projects`;
 
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const [deletingSubdomain, setDeletingSubdomain] = useState<Subdomain | null>(
@@ -91,11 +142,49 @@ const DashboardPage = () => {
   const [deletingHosting, setDeletingHosting] = useState<HostingStatus | null>(
     null,
   );
+  const [showDeleteAiProjectConfirm, setShowDeleteAiProjectConfirm] =
+    useState(false);
+  const [deletingAiProject, setDeletingAiProject] =
+    useState<AiProjectSummary | null>(null);
+  const [aiProjectDeletePending, setAiProjectDeletePending] = useState(false);
   const [toast, setToast] = useState<{
     message: string;
     type: "success" | "error" | "info";
     isVisible: boolean;
   }>({ message: "", type: "success", isVisible: false });
+
+  const ownedSubdomainNames = useMemo(
+    () =>
+      new Set(
+        subdomains
+          .filter(({ subdomainName }) => !subdomainName.startsWith("_"))
+          .map(({ subdomainName }) => subdomainName.toLowerCase()),
+      ),
+    [subdomains],
+  );
+
+  // Merge published hostings + AI Builder drafts, keyed by lowercased
+  // subdomain. Published rows always win the badge when both exist. Rows for
+  // subdomains the user no longer owns are hidden (e.g. orphaned drafts).
+  const mergedSites = useMemo<SiteRow[]>(() => {
+    const byKey = new Map<string, SiteRow>();
+    for (const hosting of hostings) {
+      const key = hosting.subdomain.toLowerCase();
+      if (subdomainsLoaded && !ownedSubdomainNames.has(key)) continue;
+      byKey.set(key, { key, subdomain: hosting.subdomain, hosting });
+    }
+    for (const draft of aiProjects) {
+      const key = draft.subdomain.toLowerCase();
+      if (subdomainsLoaded && !ownedSubdomainNames.has(key)) continue;
+      const existing = byKey.get(key);
+      if (existing) {
+        byKey.set(key, { ...existing, draft });
+      } else {
+        byKey.set(key, { key, subdomain: draft.subdomain, draft });
+      }
+    }
+    return Array.from(byKey.values());
+  }, [hostings, aiProjects, subdomainsLoaded, ownedSubdomainNames]);
 
   if (!authLoading && !isAuthenticated) {
     navigate("/");
@@ -157,14 +246,37 @@ const DashboardPage = () => {
 
   const handleDeleteSubdomain = async () => {
     if (!deletingSubdomain) return;
+    const name = deletingSubdomain.subdomainName;
     try {
-      await deleteMutation.mutateAsync(deletingSubdomain.subdomainName);
-      showToast(t("dashboard.deletedSuccess"));
-      setShowDeleteConfirm(false);
-      setDeletingSubdomain(null);
+      await deleteMutation.mutateAsync(name);
     } catch (error) {
       showToast(getErrorMessage(error), "error");
+      return;
     }
+
+    // Also remove the AI Builder draft for this subdomain. Missing drafts are
+    // expected; any other cleanup failure is surfaced without hiding that the
+    // subdomain deletion itself succeeded.
+    let cleanupError: string | null = null;
+    try {
+      await aiApi.deleteProject(name);
+    } catch (error) {
+      if (!isMissingAiProjectError(error)) {
+        cleanupError = cleanupErrorMessage(error);
+      }
+    }
+    void queryClient.invalidateQueries({ queryKey: aiProjectKeys.all });
+
+    if (cleanupError) {
+      showToast(
+        `Subdomain deleted, but its AI draft couldn't be removed: ${cleanupError}`,
+        "error",
+      );
+    } else {
+      showToast(t("dashboard.deletedSuccess"));
+    }
+    setShowDeleteConfirm(false);
+    setDeletingSubdomain(null);
   };
 
   const handleCopySubdomain = async (subdomainName: string) => {
@@ -183,13 +295,70 @@ const DashboardPage = () => {
 
   const handleDeleteHosting = async () => {
     if (!deletingHosting) return;
+    const name = deletingHosting.subdomain;
     try {
-      await deleteHostingMutation.mutateAsync(deletingHosting.subdomain);
-      showToast("Hosted site deleted successfully");
-      setShowDeleteHostingConfirm(false);
-      setDeletingHosting(null);
+      await deleteHostingMutation.mutateAsync(name);
     } catch (error) {
       showToast(getErrorMessage(error), "error");
+      return;
+    }
+
+    // Deleting the hosted site also removes the AI Builder draft so a stale
+    // draft isn't left behind for the next visit.
+    let cleanupError: string | null = null;
+    try {
+      await aiApi.deleteProject(name);
+    } catch (error) {
+      if (!isMissingAiProjectError(error)) {
+        cleanupError = cleanupErrorMessage(error);
+      }
+    }
+    void queryClient.invalidateQueries({ queryKey: aiProjectKeys.all });
+
+    if (cleanupError) {
+      showToast(
+        `Hosted site deleted, but its AI draft couldn't be removed: ${cleanupError}`,
+        "error",
+      );
+    } else {
+      showToast("Hosted site deleted successfully");
+    }
+    setShowDeleteHostingConfirm(false);
+    setDeletingHosting(null);
+  };
+
+  const handleDeleteAiProject = async () => {
+    if (!deletingAiProject || aiProjectDeletePending) return;
+    const target = deletingAiProject;
+    setAiProjectDeletePending(true);
+    try {
+      try {
+        await aiApi.deleteProject(target.subdomain);
+      } catch (error) {
+        if (!isMissingAiProjectError(error)) throw error;
+      }
+      queryClient.setQueryData<AiProjectList>(aiProjectKeys.all, (prev) =>
+        prev
+          ? {
+              ...prev,
+              projects: prev.projects.filter(
+                (p) =>
+                  p.subdomain.toLowerCase() !== target.subdomain.toLowerCase(),
+              ),
+            }
+          : prev,
+      );
+      void queryClient.invalidateQueries({ queryKey: aiProjectKeys.all });
+      showToast("Draft project deleted");
+      setShowDeleteAiProjectConfirm(false);
+      setDeletingAiProject(null);
+    } catch (error) {
+      showToast(
+        aiProjectErrorMessage(error, "Couldn't delete that draft project."),
+        "error",
+      );
+    } finally {
+      setAiProjectDeletePending(false);
     }
   };
 
@@ -205,6 +374,25 @@ const DashboardPage = () => {
         showToast(
           `${hosting.subdomain}${DOMAIN_SUFFIX} re-deployed successfully`,
         ),
+    });
+  };
+
+  const handleOpenBuilder = (
+    subdomainName: string,
+    options?: { newlyCreated?: boolean },
+  ) => {
+    navigate(`${ROUTES.AI_BUILDER}/${encodeURIComponent(subdomainName)}`, {
+      state: options?.newlyCreated ? { newlyCreated: true } : undefined,
+    });
+  };
+
+  const showAIBuilderModal = () => {
+    // The modal reads subdomains, hostings, and AI projects through hooks so
+    // it never operates on a stale snapshot captured when it was opened.
+    NiceModal.show(AIBuilderModal, {
+      registrarAtCapacity,
+      onCreateSubdomain: handleCreateSubdomain,
+      onOpenBuilder: handleOpenBuilder,
     });
   };
 
@@ -234,6 +422,12 @@ const DashboardPage = () => {
         handleUpdateSubdomain(data, subdomain.subdomainName),
       onNavigateToDocs: handleNavigateToDocs,
       subdomain,
+      // Only an actually hosted (deployed) site locks DNS records; an
+      // unpublished AI draft does not.
+      isHosted: hostings.some(
+        (h) =>
+          h.subdomain.toLowerCase() === subdomain.subdomainName.toLowerCase(),
+      ),
       isLoading: updateMutation.isPending,
       error: updateMutation.error?.message || null,
     });
@@ -429,16 +623,25 @@ const DashboardPage = () => {
 
         <SectionCard
           partNumber="02"
-          title="Hosted Sites"
-          subtitle="Deploy and manage static sites on your subdomains"
+          title="Hosted Sites & AI Builder"
+          subtitle={`Build & deploy static HTML/CSS/JS sites with AI (${aiProjectUsage} · ${AI_DAILY_MSG_LIMIT} msgs/day)`}
           action={
-            <button
-              onClick={showDeployModal}
-              className="bp-btn bp-btn-accent font-bold"
-              style={{ fontSize: 14 }}
-            >
-              + Deploy new site
-            </button>
+            <div className="flex flex-wrap items-center gap-3">
+              <button
+                onClick={showDeployModal}
+                className="bp-btn font-bold"
+                style={{ fontSize: 14 }}
+              >
+                + Upload Folder
+              </button>
+              <button
+                onClick={showAIBuilderModal}
+                className="bp-btn bp-btn-accent font-bold"
+                style={{ fontSize: 14 }}
+              >
+                + Create with AI
+              </button>
+            </div>
           }
         >
           {hostingsLoading ? (
@@ -446,71 +649,146 @@ const DashboardPage = () => {
               <span className="bp-cursor inline-block h-3 mr-1" />
               Loading hosted sites...
             </div>
-          ) : hostings.length === 0 ? (
+          ) : mergedSites.length === 0 ? (
             <div className="text-center py-8">
               <p className="text-bp-inkSoft mb-3">
                 You haven't deployed any sites yet.
               </p>
-              <button
-                onClick={showDeployModal}
-                className="text-bp-accent hover:underline text-sm font-bold"
-              >
-                → Deploy your first site
-              </button>
+              <div className="flex flex-wrap items-center justify-center gap-4">
+                <button
+                  onClick={showDeployModal}
+                  className="text-bp-accent hover:underline text-sm font-bold"
+                >
+                  → Upload your first site
+                </button>
+                <button
+                  onClick={showAIBuilderModal}
+                  className="text-bp-accent hover:underline text-sm font-bold"
+                >
+                  → Create one with AI
+                </button>
+              </div>
             </div>
           ) : (
             <div className="space-y-3">
-              {hostings.map((hosting: HostingStatus) => (
-                <ItemRow key={hosting.subdomain}>
-                  <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3">
-                    <div className="flex-1 min-w-0">
-                      <h3 className="font-bold text-bp-ink text-lg mb-1">
-                        {hosting.subdomain}
-                        <span className="text-bp-inkSoft">{DOMAIN_SUFFIX}</span>
-                      </h3>
-                      <a
-                        href={hosting.url}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="font-mono text-xs text-bp-accent hover:underline break-all"
-                      >
-                        {hosting.url}
-                      </a>
-                      <div className="flex flex-wrap items-center gap-3 mt-2 font-mono text-[10px] tracking-[0.05em] text-bp-inkSoft">
-                        <span>{hosting.fileCount} FILES</span>
-                        <span>
-                          {hosting.totalSize < 1024 * 1024
-                            ? `${(hosting.totalSize / 1024).toFixed(1)} KB`
-                            : `${(hosting.totalSize / (1024 * 1024)).toFixed(1)} MB`}
-                        </span>
-                        <span>
-                          DEPLOYED{""}
-                          {new Date(
-                            hosting.lastDeployedAt,
-                          ).toLocaleDateString()}
-                        </span>
+              {mergedSites.map((row) => {
+                const hosting = row.hosting;
+                const draft = row.draft;
+                const siteUrl = `https://${row.subdomain}${DOMAIN_SUFFIX}`;
+                const isPublished = Boolean(hosting);
+                return (
+                  <ItemRow key={row.key}>
+                    <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3">
+                      <div className="flex-1 min-w-0">
+                        <div className="flex flex-wrap items-center gap-2 mb-1">
+                          <h3 className="font-bold text-bp-ink text-lg">
+                            {row.subdomain}
+                            <span className="text-bp-inkSoft">
+                              {DOMAIN_SUFFIX}
+                            </span>
+                          </h3>
+                          {isPublished ? (
+                            <span className="font-mono text-[10px] tracking-[0.05em] border border-bp-accent2 text-bp-accent2 bg-[#2f8c4d]/10 px-1.5 py-0.5">
+                              ● PUBLISHED
+                            </span>
+                          ) : (
+                            <span className="font-mono text-[10px] tracking-[0.05em] border border-bp-accent text-bp-accent bg-[#d9542a]/10 px-1.5 py-0.5">
+                              ● UNPUBLISHED
+                            </span>
+                          )}
+                          <span className="font-mono text-[10px] tracking-[0.05em] text-bp-inkSoft border border-dashed border-bp-ink/50 px-1.5 py-0.5 bg-bp-paper">
+                            STATIC · HTML/CSS/JS
+                          </span>
+                        </div>
+                        {hosting ? (
+                          <>
+                            <a
+                              href={siteUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="font-mono text-xs text-bp-accent hover:underline break-all"
+                            >
+                              {siteUrl}
+                            </a>
+                            <div className="flex flex-wrap items-center gap-3 mt-2 font-mono text-[10px] tracking-[0.05em] text-bp-inkSoft">
+                              <span>{hosting.fileCount} FILES</span>
+                              <span>
+                                {hosting.totalSize < 1024 * 1024
+                                  ? `${(hosting.totalSize / 1024).toFixed(1)} KB`
+                                  : `${(hosting.totalSize / (1024 * 1024)).toFixed(1)} MB`}
+                              </span>
+                              <span>
+                                {`DEPLOYED ${new Date(
+                                  hosting.lastDeployedAt,
+                                ).toLocaleDateString()}`}
+                              </span>
+                            </div>
+                            {!draft && (
+                              <p className="mt-2 font-mono text-[10px] leading-relaxed tracking-[0.05em] text-bp-accent">
+                                ⚠ NO AI DRAFT YET — the first Publish in AI
+                                Builder will overwrite the live index.html.
+                              </p>
+                            )}
+                          </>
+                        ) : (
+                          <div className="flex flex-wrap items-center gap-3 mt-1">
+                            <p className="font-mono text-xs text-bp-inkSoft">
+                              Draft saved · Not published yet
+                            </p>
+                            {draft && (
+                              <span className="font-mono text-[10px] tracking-[0.05em] text-bp-inkSoft">
+                                {`UPDATED ${new Date(
+                                  draft.updatedAt,
+                                ).toLocaleDateString()}`}
+                              </span>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                      <div className="flex flex-col items-start sm:items-end gap-2 flex-shrink-0">
+                        <button
+                          onClick={() => handleOpenBuilder(row.subdomain)}
+                          className="bp-btn bp-btn-accent font-bold"
+                          style={{ fontSize: 13, padding: "7px 14px" }}
+                        >
+                          Open in AI Builder
+                        </button>
+                        <div className="flex gap-3">
+                          {hosting && (
+                            <button
+                              onClick={() => showRedeployModal(hosting)}
+                              className="text-bp-ink hover:text-bp-accent text-sm font-bold"
+                            >
+                              Re-deploy
+                            </button>
+                          )}
+                          {hosting ? (
+                            <button
+                              onClick={() => {
+                                setDeletingHosting(hosting);
+                                setShowDeleteHostingConfirm(true);
+                              }}
+                              className="text-bp-accent hover:underline text-sm font-bold"
+                            >
+                              Delete
+                            </button>
+                          ) : draft ? (
+                            <button
+                              onClick={() => {
+                                setDeletingAiProject(draft);
+                                setShowDeleteAiProjectConfirm(true);
+                              }}
+                              className="text-bp-accent hover:underline text-sm font-bold"
+                            >
+                              Delete
+                            </button>
+                          ) : null}
+                        </div>
                       </div>
                     </div>
-                    <div className="flex gap-2 flex-shrink-0">
-                      <button
-                        onClick={() => showRedeployModal(hosting)}
-                        className="text-bp-ink hover:text-bp-accent text-sm font-bold"
-                      >
-                        Re-deploy
-                      </button>
-                      <button
-                        onClick={() => {
-                          setDeletingHosting(hosting);
-                          setShowDeleteHostingConfirm(true);
-                        }}
-                        className="text-bp-accent hover:underline text-sm font-bold"
-                      >
-                        Delete
-                      </button>
-                    </div>
-                  </div>
-                </ItemRow>
-              ))}
+                  </ItemRow>
+                );
+              })}
             </div>
           )}
         </SectionCard>
@@ -612,6 +890,55 @@ const DashboardPage = () => {
                 style={{ fontSize: 14 }}
               >
                 {deleteHostingMutation.isPending ? "Deleting..." : "Delete"}
+              </button>
+            </div>
+          </BlueprintCard>
+        </div>
+      )}
+
+      {/* Delete AI Builder draft confirmation */}
+      {showDeleteAiProjectConfirm && (
+        <div className="fixed inset-0 bg-bp-ink/30 flex items-center justify-center p-4 z-50">
+          <BlueprintCard
+            className="p-6 max-w-md w-full"
+            tone="accent"
+            bg="bg-bp-paper"
+            noSnapCorners
+          >
+            <span className="font-mono text-[10px] tracking-tape text-bp-accent border border-bp-accent px-1.5 py-0.5">
+              ✕ DELETE
+            </span>
+            <h3 className="font-bold text-bp-ink text-xl tracking-tight mt-3">
+              Delete draft project
+            </h3>
+            <p className="text-bp-ink text-sm mt-3">
+              Are you sure you want to delete the unpublished draft{" "}
+              <span className="font-mono font-bold text-bp-ink">
+                {deletingAiProject?.subdomain}
+                {DOMAIN_SUFFIX}
+              </span>
+              ? Its draft files and chat history will be removed and cannot be
+              undone.
+            </p>
+            <div className="flex gap-3 justify-end mt-5">
+              <button
+                onClick={() => {
+                  setShowDeleteAiProjectConfirm(false);
+                  setDeletingAiProject(null);
+                }}
+                className="bp-btn"
+                style={{ fontSize: 14 }}
+                disabled={aiProjectDeletePending}
+              >
+                {t("dashboard.cancel")}
+              </button>
+              <button
+                onClick={() => void handleDeleteAiProject()}
+                disabled={aiProjectDeletePending}
+                className="bp-btn bp-btn-accent font-bold"
+                style={{ fontSize: 14 }}
+              >
+                {aiProjectDeletePending ? "Deleting..." : "Delete"}
               </button>
             </div>
           </BlueprintCard>
